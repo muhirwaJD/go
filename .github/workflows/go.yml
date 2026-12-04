@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  schedule:
+    - cron: "0 6 * * 1" # Mondays 06:00 UTC: catch new advisories even without pushes
+  workflow_dispatch: # "Run workflow" button in the Actions tab
 
 permissions:
   contents: read
@@ -14,13 +17,36 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # 1. Find every Go module (any folder with a go.mod) so new projects
+  #    are checked automatically. The repo-root scratch module is skipped.
+  discover:
+    name: Find modules
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      modules: ${{ steps.find.outputs.modules }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: find
+        run: |
+          modules=$(find . -mindepth 2 -name go.mod \
+              -not -path './.claude/*' -not -path '*/tmp/*' -not -path '*/vendor/*' \
+              -exec dirname {} \; \
+            | sed 's|^\./||' | sort \
+            | jq -R -s -c 'split("\n") | map(select(length > 0))')
+          echo "modules=$modules" >> "$GITHUB_OUTPUT"
+          echo "Found modules: $modules"
+
+  # 2. Code quality: format, tidy, vet, build, test.
   check:
+    name: Check (${{ matrix.module }})
+    needs: discover
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        module: [CLI-apps/task-tracker, phase-1-go-fundamentals, phase-2-databases]
+        module: ${{ fromJSON(needs.discover.outputs.modules) }}
     defaults:
       run:
         working-directory: ${{ matrix.module }}
@@ -28,8 +54,8 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6
         with:
-          go-version-file: ${{ matrix.module }}/go.mod
-          cache-dependency-path: ${{ matrix.module }}/go.sum
+          go-version: stable # latest patched Go; go.mod's `go` line is only the minimum
+          cache-dependency-path: ${{ matrix.module }}/go.*
       - name: Format
         run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
       - name: Tidy
@@ -40,5 +66,26 @@ jobs:
         run: go build ./...
       - name: Test
         run: go test -race ./...
-      - name: Vulnerabilities
+
+  # 3. Security: known vulnerabilities in Go and in dependencies.
+  #    A separate job, so a new advisory doesn't hide the code-quality results.
+  security:
+    name: Vulnerabilities (${{ matrix.module }})
+    needs: discover
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        module: ${{ fromJSON(needs.discover.outputs.modules) }}
+    defaults:
+      run:
+        working-directory: ${{ matrix.module }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache-dependency-path: ${{ matrix.module }}/go.*
+      - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
